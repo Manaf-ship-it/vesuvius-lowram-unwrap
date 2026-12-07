@@ -1,0 +1,10 @@
+weights/
+out/
+work/
+ct_chunks/
+build/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+*.pyc
