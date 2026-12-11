@@ -59,8 +59,9 @@ class LazySheets:
         return self.rows[oz][gid]
 
 
-def select_sheets(rows_dir, rows, umb, theta_deg, r_range, lazy=True, sub=50):
-    """Sheets whose barycentre lies in the angular sector / radius range. Returns (SH, WIN, nodes, subsampled vertices)."""
+def select_sheets(rows_dir, rows, umb, theta_deg, r_range, lazy=True, sub=50, xy_box=None):
+    """Sheets whose barycentre lies in the angular sector / radius range (and in `xy_box` = (x_min, x_max, y_min, y_max)
+    when given). Returns (SH, WIN, nodes, subsampled vertices)."""
     uz, ux, uy = umb
     t_lo, t_hi = theta_deg
     width = (t_hi - t_lo) % 360.0 or 360.0
@@ -74,7 +75,8 @@ def select_sheets(rows_dir, rows, umb, theta_deg, r_range, lazy=True, sub=50):
             xu, yu = np.interp(c[2], uz, ux), np.interp(c[2], uz, uy)
             th = np.degrees(np.arctan2(c[1] - yu, c[0] - xu))
             r_c = float(np.hypot(c[0] - xu, c[1] - yu))
-            if ((th - t_lo) % 360.0) <= width and r_range[0] <= r_c <= r_range[1]:
+            in_xy = xy_box is None or (xy_box[0] <= c[0] <= xy_box[1] and xy_box[2] <= c[1] <= xy_box[3])
+            if ((th - t_lo) % 360.0) <= width and r_range[0] <= r_c <= r_range[1] and in_xy:
                 gid = (oz // 64) * ROW_ID + int(sid)
                 WIN[gid] = win; nodes.append(gid); keep.add(gid); allv.append(v[::sub].copy())
                 if not lazy:
@@ -85,6 +87,14 @@ def select_sheets(rows_dir, rows, umb, theta_deg, r_range, lazy=True, sub=50):
     if not nodes:
         raise RuntimeError("no HercuViT sheet in the requested box")
     return (LazySheets(rows_dir, keep_by_row) if lazy else SH), WIN, nodes, np.concatenate(allv)
+
+
+class NoLas:
+    """Orientation gate used without lasagna predictions: no local normal is available, so no edge is turned repulsive
+    by an orientation disagreement (the distance / overlap gates and the cannot-link constraints still apply)."""
+
+    def query_point_outward(self, p):
+        return np.zeros(3), False
 
 
 class LasagnaBox:

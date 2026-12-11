@@ -1,4 +1,4 @@
-"""Window planning on the coarse CT + lasagna field, and HercuViT v0 sheet inference (one .asv mesh database per row).
+"""Window planning on the coarse CT (and the lasagna field when available), and HercuViT v0 sheet inference (one .asv mesh database per row).
 
 A window is a 128^3 level-0 cube on a 64-voxel grid (overlap 0.5). A row is the set of windows with the same z origin."""
 from __future__ import annotations
@@ -29,41 +29,65 @@ def _window_means(slab32, ny, nx):
     return win / float(32 ** 3)
 
 
-def plan_windows(ct_l2: ZarrArray, gm_l2: ZarrArray, z_min: int, z_max: int, umb, theta_deg, r_range, ct_min=50.0,
-                 gm_min=0.045, gm_scale=1000.0):
+def plan_windows(ct_l2: ZarrArray, gm_l2: ZarrArray | None, z_min: int, z_max: int, umb, theta_deg, r_range, ct_min=50.0,
+                 gm_min=0.045, gm_scale=1000.0, xy_box=None, env_min=0.5):
     """Windows inside the box: rows oz in [z_min, z_max - 128] (step 64), window centre within the angular sector
     `theta_deg` = (lo, hi) (degrees, atan2(y - y_c, x - x_c) around the centre line) and radius range `r_range`
-    (level-0 voxels), with level-2 CT mean >= ct_min and lasagna gradient magnitude mean >= gm_min."""
+    (level-0 voxels), and - if `xy_box` = (x_min, x_max, y_min, y_max) is given - window entirely inside that box.
+    Kept if the level-2 CT mean >= ct_min and, with lasagna (`gm_l2`), the lasagna gradient magnitude mean >= gm_min;
+    without lasagna, if >= `env_min` of the window lies inside the papyrus envelope of the level-2 slices (CT only)."""
     uz, ux, uy = umb
     oz0 = int(np.ceil(z_min / STEP)) * STEP
     rows_oz = list(range(oz0, z_max - P + 1, STEP))
     if not rows_oz:
         raise ValueError("z range shorter than one 128-voxel window")
     xc_all = np.interp(np.array(rows_oz) + P / 2, uz, ux); yc_all = np.interp(np.array(rows_oz) + P / 2, uz, uy)
-    rmax = r_range[1] + P
-    y_lo = int(max(0, (min(yc_all) - rmax) // STEP * STEP)); y_hi = int(min(ct_l2.shape[1] * 4, max(yc_all) + rmax + P))
-    x_lo = int(max(0, (min(xc_all) - rmax) // STEP * STEP)); x_hi = int(min(ct_l2.shape[2] * 4, max(xc_all) + rmax + P))
+    if xy_box is not None:
+        bx0, bx1, by0, by1 = (int(v) for v in xy_box)
+        y_lo, y_hi = max(0, by0 // STEP * STEP), min(ct_l2.shape[1] * 4, by1)
+        x_lo, x_hi = max(0, bx0 // STEP * STEP), min(ct_l2.shape[2] * 4, bx1)
+    else:
+        rmax = r_range[1] + P
+        y_lo = int(max(0, (min(yc_all) - rmax) // STEP * STEP)); y_hi = int(min(ct_l2.shape[1] * 4, max(yc_all) + rmax + P))
+        x_lo = int(max(0, (min(xc_all) - rmax) // STEP * STEP)); x_hi = int(min(ct_l2.shape[2] * 4, max(xc_all) + rmax + P))
     z2a, z2b = rows_oz[0] // 4, rows_oz[-1] // 4 + 32
     ct = ct_l2.read(z2a, z2b, y_lo // 4, -(-y_hi // 4), x_lo // 4, -(-x_hi // 4))
-    gm = gm_l2.read(z2a, z2b, y_lo // 4, -(-y_hi // 4), x_lo // 4, -(-x_hi // 4))
+    if gm_l2 is not None:
+        gm = gm_l2.read(z2a, z2b, y_lo // 4, -(-y_hi // 4), x_lo // 4, -(-x_hi // 4))
+    else:                     # CT only: papyrus envelope of every level-2 slice of the box
+        from ..umbilicus import papyrus_mask
+        env = np.zeros(ct.shape, np.uint8)
+        for i in range(ct.shape[0]):
+            if ct[i].any():
+                env[i] = papyrus_mask(ct[i])[1]
     ny, nx = (y_hi - y_lo - P) // STEP + 1, (x_hi - x_lo - P) // STEP + 1
     t_lo, t_hi = theta_deg
     rows, stats = {}, {}
     for oz, xc, yc in zip(rows_oz, xc_all, yc_all):
         i = oz // 4 - z2a
         ct_m = _window_means(ct[i:i + 32], ny, nx)
-        gm_m = _window_means(gm[i:i + 32], ny, nx) / gm_scale
+        if gm_l2 is not None:
+            ok = (_window_means(gm[i:i + 32], ny, nx) / gm_scale) >= gm_min
+        else:
+            ok = _window_means(env[i:i + 32], ny, nx) >= env_min
         iy, ix = np.mgrid[0:ny, 0:nx]
-        cy, cx = y_lo + iy * STEP + P / 2, x_lo + ix * STEP + P / 2
+        oy, ox = y_lo + iy * STEP, x_lo + ix * STEP
+        cy, cx = oy + P / 2, ox + P / 2
         r = np.hypot(cx - xc, cy - yc)
         th = np.degrees(np.arctan2(cy - yc, cx - xc))
         in_sec = ((th - t_lo) % 360.0) <= ((t_hi - t_lo) % 360.0 or 360.0)
-        sel = (ct_m >= ct_min) & (gm_m >= gm_min) & in_sec & (r >= r_range[0]) & (r <= r_range[1])
+        sel = (ct_m >= ct_min) & ok & in_sec & (r >= r_range[0]) & (r <= r_range[1])
+        if xy_box is not None:
+            sel &= (ox >= bx0) & (ox + P <= bx1) & (oy >= by0) & (oy + P <= by1)
         rows[oz] = [[int(y_lo + a * STEP), int(x_lo + b * STEP)] for a, b in np.argwhere(sel)]
         stats[oz] = int(sel.sum())
-    return {"rows": {str(k): v for k, v in rows.items()}, "n_windows": int(sum(stats.values())),
-            "criteria": {"ct_l2_mean_min": ct_min, "lasagna_grad_mag_mean_min": gm_min, "window": P, "step": STEP,
-                         "theta_deg": list(theta_deg), "r_range_vox": list(r_range), "z": [z_min, z_max]}}
+    crit = {"ct_l2_mean_min": ct_min, "window": P, "step": STEP, "theta_deg": list(theta_deg), "r_range_vox": list(r_range),
+            "z": [z_min, z_max], "xy_box": list(xy_box) if xy_box is not None else None}
+    if gm_l2 is not None:
+        crit["lasagna_grad_mag_mean_min"] = gm_min
+    else:
+        crit["papyrus_envelope_fraction_min"] = env_min
+    return {"rows": {str(k): v for k, v in rows.items()}, "n_windows": int(sum(stats.values())), "criteria": crit}
 
 
 class WindowReader:
@@ -90,8 +114,10 @@ def load_model(device):
 
 def _forward(model, x_list, device, cuda, voxel_um):
     import torch
+    from ..util import amp_dtype
+    amp = amp_dtype(device) if cuda else None
     xb = torch.from_numpy(np.stack(x_list, axis=0)).to(device, non_blocking=True)
-    with torch.no_grad(), torch.autocast(device_type="cuda" if cuda else "cpu", dtype=torch.bfloat16, enabled=cuda):
+    with torch.no_grad(), torch.autocast(device_type="cuda" if cuda else "cpu", dtype=amp or torch.float32, enabled=amp is not None):
         _, meshes = model.forward_meshes(xb, voxel_um=voxel_um)
     del xb
     return meshes

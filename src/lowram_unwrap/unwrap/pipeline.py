@@ -1,10 +1,13 @@
-"""`vlu unwrap`: OME-Zarr CT + lasagna normals + centre line + box  ->  VC3D tifxyz surfaces.
+"""`vlu unwrap`: OME-Zarr CT (+ optional lasagna normals and centre line) + box  ->  VC3D tifxyz surfaces.
+
+Without --lasagna the windows are selected on the level-2 CT alone and the sheet affinities carry no orientation gate;
+without --umbilicus the centre line is estimated from the CT (convergence of the sheet normals of level-2 slices).
 
 Stages (each one is skipped when its output already exists, so a run can be resumed):
-  1. plan       window selection on the level-2 CT and lasagna gradient magnitude
+  1. plan       window selection on the level-2 CT (and lasagna gradient magnitude when given)
   2. hercuvit   HercuViT v0 sheet meshes, one .asv database per 64-voxel row (GPU); the process then re-executes
                 itself so that the CUDA context and fragmented heap are returned to the system
-  3. graph      lasagna-guided signed normal affinities (sheets loaded two rows at a time) + signed GASP
+  3. graph      signed normal affinities (lasagna-gated when given) (sheets loaded two rows at a time) + signed GASP
   4. assemble   flank joining, recruitment, axial / lateral bridging, island and radial-hook pruning
   5. surfaces   intrinsic (z, s) P-spline parameterization at 1 voxel / pixel -> tifxyz + QC figure"""
 from __future__ import annotations
@@ -18,6 +21,7 @@ import sys
 
 import numpy as np
 
+from .. import __version__
 from .. import umbilicus as umb_mod
 from ..tifxyz import write_tifxyz
 from ..util import MemoryMonitor, stage, write_json
@@ -43,16 +47,16 @@ def lasagna_arrays(lasagna: str):
 
 
 def _centre_line(args, z_lo, z_hi):
-    if args.umbilicus:
-        uz, ux, uy = umb_mod.load_control_points(args.umbilicus)
-        src = args.umbilicus
-    else:
-        est = umb_mod.estimate_from_mask(args.volume, z_range=(z_lo, z_hi))
-        cps = est["control_points"]
-        uz, ux, uy = (np.array([p[k] for p in cps]) for k in ("z", "x", "y"))
-        src = est["source"]
-    zz, xx, yy = umb_mod.smooth_polynomial(uz, ux, uy, z_lo, z_hi)
-    return (zz, xx, yy), src
+    return umb_mod.centre_line(args.umbilicus, args.volume, z_lo, z_hi, getattr(args, "umbilicus_mode", "normals"))
+
+
+def _xy_box(args):
+    v = [getattr(args, k, None) for k in ("x_min", "x_max", "y_min", "y_max")]
+    if all(x is None for x in v):
+        return None
+    if any(x is None for x in v):
+        raise ValueError("--x-min, --x-max, --y-min and --y-max must be given together")
+    return tuple(int(x) for x in v)
 
 
 def run(args):
@@ -70,14 +74,16 @@ def run(args):
     np.savez(f"{work}/centre_line.npz", z=umb[0], x=umb[1], y=umb[2])
     theta = (args.theta_min, args.theta_max)
     r_range = (args.r_min, args.r_max)
+    xy_box = _xy_box(args)
+    LOG.info(f"centre line: {umb_src}; orientation gate: {'lasagna' if args.lasagna else 'none (CT only)'}")
 
     # 1. plan --------------------------------------------------------------------------------------------------
     f_plan = f"{work}/plan.json"
     if not os.path.exists(f_plan):
         with stage("plan") as s:
-            las, gm_scale = lasagna_arrays(args.lasagna)
+            las, gm_scale = lasagna_arrays(args.lasagna) if args.lasagna else ({"grad_mag": None}, 1000.0)
             ct2 = open_level(args.volume, 2, max_mem_chunks=0, threads=24)
-            plan = plan_windows_cli(ct2, las["grad_mag"], args, umb, theta, r_range, gm_scale)
+            plan = plan_windows_cli(ct2, las["grad_mag"], args, umb, theta, r_range, gm_scale, xy_box)
             write_json(f_plan, plan)
         timings["plan"] = round(s.dt, 1)
     plan = json.load(open(f_plan))
@@ -112,14 +118,17 @@ def run(args):
     f_groups = f"{work}/gasp.json"
     if not os.path.exists(f_groups):
         with stage("graph") as s:
-            SH, WIN, nodes, allv = asm.select_sheets(rows_dir, rows, umb, theta, r_range, lazy=True)
+            SH, WIN, nodes, allv = asm.select_sheets(rows_dir, rows, umb, theta, r_range, lazy=True, xy_box=xy_box)
             lo, hi = allv.min(0).astype(int), allv.max(0).astype(int)
             del allv
-            las, gm_scale = lasagna_arrays(args.lasagna)
-            lb = asm.LasagnaBox(las["nx"], las["ny"], las["grad_mag"], int(lo[2]) - 8, int(hi[2]) + 8, max(0, int(lo[1]) - 8),
-                                int(hi[1]) + 8, max(0, int(lo[0]) - 8), int(hi[0]) + 8, *umb, gm_scale=gm_scale)
+            if args.lasagna:
+                las, gm_scale = lasagna_arrays(args.lasagna)
+                lb = asm.LasagnaBox(las["nx"], las["ny"], las["grad_mag"], int(lo[2]) - 8, int(hi[2]) + 8, max(0, int(lo[1]) - 8),
+                                    int(hi[1]) + 8, max(0, int(lo[0]) - 8), int(hi[0]) + 8, *umb, gm_scale=gm_scale)
+            else:
+                lb = asm.NoLas()
             E, CL, st = asm.affinities(SH, WIN, *umb, lb)
-            LOG.info(f"affinities: {st['n_edges']} edges, median angle to lasagna {st['las_med_deg']} deg")
+            LOG.info(f"affinities: {st['n_edges']} edges" + (f", median angle to lasagna {st['las_med_deg']} deg" if args.lasagna else ", no orientation gate"))
             del lb, SH
             gc.collect()
             lab, G, n_merges = asm.gasp_groups(nodes, WIN, E, CL)
@@ -141,7 +150,7 @@ def run(args):
                 CL.setdefault(a, set()).add(b); CL.setdefault(b, set()).add(a)
             from collections import defaultdict
             CL = defaultdict(set, CL)
-            SH, WIN, nodes, _ = asm.select_sheets(rows_dir, rows, umb, theta, r_range, lazy=False)
+            SH, WIN, nodes, _ = asm.select_sheets(rows_dir, rows, umb, theta, r_range, lazy=False, xy_box=xy_box)
             G0 = defaultdict(list)
             for sid in SH:
                 G0[lab[sid]].append(sid)
@@ -207,8 +216,9 @@ def run(args):
         peaks["peak_rss_mb_hercuvit_process"] = hp.get("peak_rss_mb")
         if "peak_vram_mb" in hp:
             peaks["peak_vram_mb"] = hp["peak_vram_mb"]
-    report = {"volume": args.volume, "voxel_um": voxel_um, "centre_line": umb_src, "box": {"z": [args.z_min, args.z_max], "theta_deg": list(theta),
-              "r_vox": list(r_range)}, "n_windows": plan["n_windows"], "timings_s": {k: v for k, v in timings.items() if not k.endswith("_peak")},
+    report = {"version": __version__, "volume": args.volume, "voxel_um": voxel_um, "centre_line": umb_src,
+              "orientation_gate": "lasagna" if args.lasagna else "none (CT only)", "lasagna": args.lasagna,
+              "box": {"z": [args.z_min, args.z_max], "theta_deg": list(theta), "r_vox": list(r_range), "xy": list(xy_box) if xy_box else None}, "n_windows": plan["n_windows"], "timings_s": {k: v for k, v in timings.items() if not k.endswith("_peak")},
               "memory": peaks, "surfaces": summary, "level0_chunks_in_cache": len(os.listdir(vol0.cache_dir)) if vol0.cache_dir and os.path.isdir(vol0.cache_dir) else None}
     write_json(os.path.join(out, "unwrap_report.json"), report)
     if not args.no_qc:
@@ -221,6 +231,7 @@ def run(args):
     return report
 
 
-def plan_windows_cli(ct2, gm, args, umb, theta, r_range, gm_scale):
+def plan_windows_cli(ct2, gm, args, umb, theta, r_range, gm_scale, xy_box=None):
     from .hercuvit import plan_windows
-    return plan_windows(ct2, gm, args.z_min, args.z_max, umb, theta, r_range, ct_min=args.ct_min, gm_min=0.045, gm_scale=gm_scale)
+    return plan_windows(ct2, gm, args.z_min, args.z_max, umb, theta, r_range, ct_min=args.ct_min, gm_min=0.045, gm_scale=gm_scale,
+                        xy_box=xy_box)

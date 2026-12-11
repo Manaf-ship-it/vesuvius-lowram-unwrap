@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vesuvius-lowram-unwrap"
-version = "0.1.0"
+version = "0.2.0"
 description = "Low-memory autonomous scroll unwrapping to VC3D tifxyz, and 9 um ink rendering with a same-scale reverse control"
 readme = "README.md"
 license = { text = "MIT" }

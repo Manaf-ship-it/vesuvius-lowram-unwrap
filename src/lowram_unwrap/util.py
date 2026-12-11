@@ -126,3 +126,21 @@ def write_json(path: str, obj):
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=1)
     os.replace(tmp, path)
+
+
+def amp_dtype(device="cuda"):
+    """Autocast dtype for CUDA inference: bfloat16 where the GPU supports it natively (Ampere and newer), float16
+    otherwise (e.g. the T4 of free Colab). `VLU_AMP=bf16|fp16|fp32` forces a choice; returns None for fp32 / CPU."""
+    import torch
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
+        return None
+    mode = os.environ.get("VLU_AMP", "auto").lower()
+    if mode in ("fp32", "none", "off"):
+        return None
+    if mode in ("bf16", "fp16"):
+        return torch.bfloat16 if mode == "bf16" else torch.float16
+    try:
+        native = torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:     # older torch
+        native = torch.cuda.get_device_capability()[0] >= 8
+    return torch.bfloat16 if native else torch.float16

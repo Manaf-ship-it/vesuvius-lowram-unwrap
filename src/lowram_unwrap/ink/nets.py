@@ -417,6 +417,8 @@ def _tile_starts(length, patch, stride):
 
 
 def infer_fast_tta4(model, vol_17, device, patch=256, overlap=0.5, batch_size=12, tta4=True, use_bf16=True):
+    from ..util import amp_dtype
+    amp = amp_dtype(device) if use_bf16 else None
     D, H, W = vol_17.shape
     assert D == 17, f'Expected depth 17, got {D}'
     stride = max(1, int(round(patch * (1.0 - overlap))))
@@ -442,7 +444,7 @@ def infer_fast_tta4(model, vol_17, device, patch=256, overlap=0.5, batch_size=12
             acc_p = None
             for k in ks:
                 xt = torch.rot90(xb, k, dims=(3, 4)) if k else xb
-                with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                with torch.autocast('cuda', dtype=amp or torch.float32, enabled=amp is not None):
                     pt = torch.sigmoid(model(xt).float())
                 if k:
                     pt = torch.rot90(pt, -k, dims=(2, 3))
@@ -548,6 +550,8 @@ def infer_studio_vol16(model, vol16: np.ndarray, device, stride: int=48, batch_s
     starts_y = sorted(set(list(range(0, h, stride)) + [max(h - 96, 0)]))
     starts_x = sorted(set(list(range(0, w, stride)) + [max(w - 96, 0)]))
     coords = [(y, x) for y in starts_y for x in starts_x if not empty[y:y + 96, x:x + 96].all()]
+    from ..util import amp_dtype
+    amp = amp_dtype(device)
 
     def crop128(y, x):
         tile = vol16[:, max(0, y):min(h, y + 128), max(0, x):min(w, x + 128)]
@@ -561,7 +565,7 @@ def infer_studio_vol16(model, vol16: np.ndarray, device, stride: int=48, batch_s
         raw = np.stack([crop128(y - 16, x - 16) for y, x in bc])
         x = torch.from_numpy(raw[:, None]).to(device=device, dtype=torch.float32)
         x.clamp_(0.0, 200.0).div_(255.0)
-        with torch.autocast('cuda', dtype=torch.bfloat16):
+        with torch.autocast('cuda', dtype=amp or torch.float32, enabled=amp is not None):
             logits = model(x)
         probs = logits[:, 0, 16:112, 16:112].float().sigmoid().cpu().numpy()
         for (y, x0), p in zip(bc, probs):

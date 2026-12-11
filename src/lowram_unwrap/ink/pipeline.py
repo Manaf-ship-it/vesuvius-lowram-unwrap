@@ -3,6 +3,7 @@
 Default reader F2 = sqrt(n(ik_clean) * n(Studio Soft)), where n() maps the forward prediction's [p50, p99.5]
 (inside the surface mask) to [0, 1]. The negative control `rev` (same layers in reversed order, i.e. looking at the
 verso side) is mapped with the forward scale - never with its own - so that forward and reverse are directly comparable.
+`--fast-reverse` computes that control in a single pass while the forward keeps its full test-time augmentation.
 Outputs per surface: f2_fwd.png / f2_rev.png (1:1), fibers.png, plate.png (fibers | forward | reverse, 1 cm bar),
 float16 maps (.npy) and metrics.json (stroke-score ratio forward / reverse)."""
 from __future__ import annotations
@@ -13,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import time
 
 import numpy as np
 
@@ -59,10 +61,16 @@ def shared_scale(pf, pr, mask, lo_q=50.0, hi_q=99.5):
 
 
 class Readers:
-    def __init__(self, names, device, fast=False):
+    """Ink readers. `fast`: forward and reverse in a single pass each (depth +2, no UV scale). `fast_reverse`: forward at
+    full quality (depths +1..+3, rotation TTA, UV 1.0/1.15) and the reverse control in a single pass (ik-like readers:
+    depth +3, no UV scale, no rotation TTA; Studio: tile stride 64 instead of 48) - a cheaper, slightly noisier reverse,
+    still mapped on the forward scale."""
+
+    def __init__(self, names, device, fast=False, fast_reverse=False):
         import torch
         from . import nets
-        self.torch, self.nets, self.dev, self.fast = torch, nets, torch.device(device), fast
+        self.torch, self.nets, self.dev, self.fast, self.fast_reverse = torch, nets, torch.device(device), fast, fast_reverse
+        self.seconds = {}
         self.m = {}
         if "ik" in names:
             self.m["ik"], _ = nets.load_ink_model(fetch_weight("ik_clean"), device=self.dev)
@@ -86,19 +94,22 @@ class Readers:
         nets = self.nets
         H, W = sv.shape[1:]
 
-        def one(vol17):
+        def one(vol17, quick=False):
             outs = []
             for m in models:
-                p = nets.infer_fast_tta4(m, vol17, device=self.dev, patch=256, overlap=0.5, batch_size=12, tta4=True)
-                if not self.fast:   # UV scale test-time augmentation: 0.5 * (1.00x + 1.15x)
+                p = nets.infer_fast_tta4(m, vol17, device=self.dev, patch=256, overlap=0.5, batch_size=12, tta4=not quick)
+                if not (self.fast or quick):   # UV scale test-time augmentation: 0.5 * (1.00x + 1.15x)
                     pz = nets.infer_fast_tta4(m, nets.resize_vol17_uv(vol17, 1.15), device=self.dev, patch=256, overlap=0.5,
                                               batch_size=12, tta4=True)
                     p = 0.5 * (p + nets.resize_map_2d(pz, H, W))
                 outs.append(p)
             return np.mean(outs, axis=0)
         dzs = (2,) if self.fast else (1, 2, 3)
+        t0 = time.time()
         fwd = np.mean([one(nets.slice_17_from_31(sv, dz, reverse=False)) for dz in dzs], axis=0)
-        rev = one(nets.slice_17_from_31(sv, dzs[-1], reverse=True))
+        t1 = time.time()
+        rev = one(nets.slice_17_from_31(sv, dzs[-1], reverse=True), quick=self.fast_reverse and not self.fast)
+        self._t = (t1 - t0, time.time() - t1)
         return fwd.astype(np.float32), rev.astype(np.float32)
 
     def predict(self, name, sv):
@@ -109,11 +120,16 @@ class Readers:
             out = self._ik_like(self.m["tequilayuen"], sv)
         elif name == "studio":
             st = self.m["studio"]
+            t0 = time.time()
             fwd = nets.infer_studio_vol16(st, np.ascontiguousarray(sv[10:26]), self.dev, stride=48, batch_size=4)
-            rev = nets.infer_studio_vol16(st, np.ascontiguousarray(sv[23:7:-1]), self.dev, stride=48, batch_size=4)
+            t1 = time.time()
+            rev_stride = 64 if (self.fast_reverse and not self.fast) else 48   # fewer, still overlapping 96-px tiles
+            rev = nets.infer_studio_vol16(st, np.ascontiguousarray(sv[23:7:-1]), self.dev, stride=rev_stride, batch_size=4)
+            self._t = (t1 - t0, time.time() - t1)
             out = (fwd.astype(np.float32), rev.astype(np.float32))
         else:
             raise ValueError(name)
+        self.seconds[name] = {"forward": round(self._t[0], 1), "reverse": round(self._t[1], 1)}
         self.torch.cuda.empty_cache()
         return out
 
@@ -138,11 +154,28 @@ def load_surface(src, work, crop=None):
     return X, Y, Z, geo, valid, strict
 
 
+_CENTRE_CACHE = {}
+
+
+def _estimated_centre(volume, Z, geo, mode):
+    """Centre line from the CT for the z range of one surface (cached per 256-voxel z band)."""
+    zs = Z[geo]
+    zlo, zhi = float(np.percentile(zs, 1)), float(np.percentile(zs, 99))
+    key = (volume, mode, int(zlo // 256), int(zhi // 256))
+    if key not in _CENTRE_CACHE:
+        (zz, xx, yy), src = umb_mod.centre_line(None, volume, zlo - 64, zhi + 64, mode)
+        _CENTRE_CACHE[key] = ((zz, xx, yy), src)
+    return _CENTRE_CACHE[key]
+
+
 def run_one(args, src, out, readers, vol0, umb, voxel_um):
     os.makedirs(out, exist_ok=True)
     X, Y, Z, geo, valid, strict = load_surface(src, out, args.crop)
     H, W = X.shape
     LOG.info(f"surface {src}: {H} x {W} px at 1 voxel/px, {valid.mean() * 100:.1f} % valid")
+    centre_src = getattr(args, "umbilicus", None) or "CT mask barycentre (whole scroll)"
+    if umb is None:
+        umb, centre_src = _estimated_centre(args.volume, Z, geo, "normals")
     P32, N32, _ = positions_and_normals(X, Y, Z, geo, umb)
     del X, Y, Z
     with stage("surface volume"):
@@ -162,6 +195,7 @@ def run_one(args, src, out, readers, vol0, umb, voxel_um):
     del P32, N32
     np.save(os.path.join(out, "fibers_k0.npy"), sv[14:17].mean(0).astype(np.uint8))
     preds = {}
+    readers.seconds = {}
     for name in readers.m:
         with stage(f"reader {name}"):
             pf, pr = readers.predict(name, sv)
@@ -183,7 +217,8 @@ def run_one(args, src, out, readers, vol0, umb, voxel_um):
     save_maps(out, fibers, ff, fr, valid, voxel_um, args.reader, title=args.title or os.path.basename(out))
     m = {"surface": src, "reader": args.reader, "shape": [H, W], "area_cm2": round(float(valid.sum()) * (voxel_um * 1e-4) ** 2, 4),
          "stroke_score_fwd": round(sf, 5), "stroke_score_rev": round(sr, 5), "stroke_ratio_fwd_rev": round(sf / max(sr, 1e-9), 3),
-         "level0_chunks": n_chunks, "registration": not args.no_align, "fast": bool(args.fast)}
+         "level0_chunks": n_chunks, "registration": not args.no_align, "fast": bool(args.fast),
+         "fast_reverse": bool(getattr(args, "fast_reverse", False)), "reader_seconds": dict(readers.seconds), "centre_line": centre_src}
     write_json(os.path.join(out, "metrics.json"), m)
     LOG.info(f"stroke ratio forward / reverse = {m['stroke_ratio_fwd_rev']}")
     return m
@@ -202,19 +237,25 @@ def run(args):
                 srcs += sorted(os.path.join(s, d) for d in os.listdir(s) if os.path.exists(os.path.join(s, d, "x.tif")))
             else:
                 srcs.append(s)
+        mode = getattr(args, "umbilicus_mode", "normals")
         if args.umbilicus:
-            uz, ux, uy = umb_mod.load_control_points(args.umbilicus)
-        else:
+            umb = umb_mod.load_control_points(args.umbilicus)
+        elif mode == "mask":
             est = umb_mod.estimate_from_mask(args.volume, n_heights=5)
-            uz, ux, uy = (np.array([p[k] for p in est["control_points"]]) for k in ("z", "x", "y"))
+            umb = tuple(np.array([p[k] for p in est["control_points"]]) for k in ("z", "x", "y"))
+        else:
+            umb = None    # estimated per surface from the CT slices it spans
         names = {"f2": ("ik", "studio"), "ik": ("ik",), "studio": ("studio",), "tequilayuen": ("tequilayuen",)}[args.reader]
-        readers = Readers(names, args.device, fast=args.fast)
+        readers = Readers(names, args.device, fast=args.fast, fast_reverse=getattr(args, "fast_reverse", False))
         res = []
         srcs = srcs[:args.max_surfaces]
+        t_all = time.time()
         for s, tag in zip(srcs, surface_tags(srcs)):
-            res.append(run_one(args, s, os.path.join(out, tag), readers, vol0, (uz, ux, uy), voxel_um))
+            res.append(run_one(args, s, os.path.join(out, tag), readers, vol0, umb, voxel_um))
+        t_all = time.time() - t_all
     rep = {"volume": args.volume, "voxel_um": voxel_um, "surfaces": res, "memory": mon.summary(),
-           "chunks_downloaded_l0": vol0.n_downloaded}
+           "chunks_downloaded_l0": vol0.n_downloaded, "seconds_all_surfaces": round(t_all, 1),
+           "fast": bool(args.fast), "fast_reverse": bool(getattr(args, "fast_reverse", False))}
     write_json(os.path.join(out, "ink_report.json"), rep)
     if not args.keep_chunks and not args.chunk_cache:
         shutil.rmtree(cache, ignore_errors=True)

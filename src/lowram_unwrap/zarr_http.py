@@ -21,8 +21,9 @@ import numpy as np
 _TLS = threading.local()
 
 
-def http_get(url: str, timeout: float = 45.0, retries: int = 5):
-    """GET with a per-thread keep-alive connection. Returns (status, bytes); 403/404 return (status, b"")."""
+def http_get(url: str, timeout: float = 45.0, retries: int = 5, byte_range=None):
+    """GET with a per-thread keep-alive connection. Returns (status, bytes); 403/404/416 return (status, b"").
+    `byte_range` = (first, last) requests only those bytes (HTTP Range, status 206)."""
     u = urllib.parse.urlsplit(url)
     path = u.path + (f"?{u.query}" if u.query else "")
     for att in range(retries):
@@ -34,12 +35,15 @@ def http_get(url: str, timeout: float = 45.0, retries: int = 5):
             if conn is None:
                 cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
                 conn = conns[u.netloc] = cls(u.netloc, timeout=timeout)
-            conn.request("GET", path, headers={"Connection": "keep-alive"})
+            hdr = {"Connection": "keep-alive"}
+            if byte_range is not None:
+                hdr["Range"] = f"bytes={int(byte_range[0])}-{int(byte_range[1])}"
+            conn.request("GET", path, headers=hdr)
             resp = conn.getresponse()
             data = resp.read()
-            if resp.status == 200:
-                return 200, data
-            if resp.status in (403, 404):
+            if resp.status in (200, 206):
+                return resp.status, data
+            if resp.status in (403, 404, 416):
                 return resp.status, b""
         except Exception:
             try:
@@ -165,6 +169,34 @@ class ZarrArray:
             finally:
                 self.max_mem = mm
         return len(todo)
+
+    def read_plane(self, z, y0=0, y1=None, x0=0, x1=None) -> np.ndarray:
+        """One z plane [y0,y1) x [x0,x1). For uncompressed C-order chunks served over HTTP only the bytes of that plane
+        are requested (one HTTP Range per chunk, 1/128 of the chunk); otherwise the chunks are read whole."""
+        y1 = self.shape[1] if y1 is None else y1
+        x1 = self.shape[2] if x1 is None else x1
+        cz, cy, cx = self.chunks
+        if self.codec is not None or not self.url.startswith(("http://", "https://")) or self.dtype.itemsize != 1:
+            return self.read(z, z + 1, y0, y1, x0, x1)[0]
+        out = np.full((y1 - y0, x1 - x0), self.fill, dtype=self.dtype)
+        a, dz = z // cz, z % cz
+        keys = [(b, c) for b in range(y0 // cy, (y1 - 1) // cy + 1) for c in range(x0 // cx, (x1 - 1) // cx + 1)]
+
+        def put(k):
+            b, c = k
+            st, raw = http_get(self._key_url((a, b, c)), byte_range=(dz * cy * cx, (dz + 1) * cy * cx - 1))
+            if st == 206 and len(raw) == cy * cx:
+                blk = np.frombuffer(raw, dtype=self.dtype).reshape(cy, cx)
+            elif st == 200 and len(raw) == cz * cy * cx:   # server ignored the Range header: whole chunk
+                blk = np.frombuffer(raw, dtype=self.dtype).reshape(cz, cy, cx)[dz]
+            else:                                           # missing chunk (fill value) or unexpected size
+                return
+            ya, yb = max(y0, b * cy), min(y1, (b + 1) * cy)
+            xa, xb = max(x0, c * cx), min(x1, (c + 1) * cx)
+            out[ya - y0:yb - y0, xa - x0:xb - x0] = blk[ya - b * cy:yb - b * cy, xa - c * cx:xb - c * cx]
+        with ThreadPoolExecutor(max_workers=max(self.threads, 16)) as ex:
+            list(ex.map(put, keys))
+        return out
 
     def read(self, z0, z1, y0, y1, x0, x1) -> np.ndarray:
         """Dense box [z0,z1) x [y0,y1) x [x0,x1) (zeros outside the volume)."""
